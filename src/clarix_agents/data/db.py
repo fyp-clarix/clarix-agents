@@ -5,6 +5,7 @@ wallet keys are out of reach even by mistake. Nothing here writes: outputs go th
 """
 
 from typing import Any
+from uuid import UUID
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -38,7 +39,8 @@ async def fetch(sql: str, *params: Any) -> list[dict[str, Any]]:
         raise RuntimeError("AGENT_DATABASE_URL is not set")
     async with _pool.connection() as conn, conn.cursor() as cur:
         await cur.execute(sql, params)
-        return await cur.fetchall()
+        # Ids as plain strings, the way the API takes them (psycopg returns uuid.UUID).
+        return [{k: str(v) if isinstance(v, UUID) else v for k, v in row.items()} for row in await cur.fetchall()]
 
 
 async def fetch_one(sql: str, *params: Any) -> dict[str, Any] | None:

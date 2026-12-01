@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from ..backend import BackendError, as_user
 from ..config import settings
 from ..graphs.copilot.graph import TurnContext, run_turn
+from ..models import BUSY_MESSAGE, is_rate_limited
 
 log = logging.getLogger("clarix.turns")
 router = APIRouter()
@@ -54,16 +55,24 @@ async def turn(body: Turn, authorization: str | None = Header(default=None)) -> 
             yield _sse("progress", {"text": "Reading the conversation…"})
             # The backend already stored the user's side of this turn, so the history ends with it.
             history = (await backend.get(f"/copilot/threads/{body.threadId}/messages"))["items"]
-            async for event, data in run_turn(history, context):
+            answer = body.action.model_dump() if body.action else None
+            async for event, data in run_turn(history, context, backend, answer):
                 yield _sse(event, data)
         except BackendError as error:
             log.warning("Backend refused the copilot: %s", error)
             yield _sse("error", {"message": "The copilot couldn't read this conversation."})
             yield _sse("final", {"content": "Sorry, something went wrong on my side. Please try again.", "parts": []})
-        except Exception:
-            log.exception("Copilot turn failed")
-            yield _sse("error", {"message": "The copilot hit an error."})
-            yield _sse("final", {"content": "Sorry, something went wrong on my side. Please try again.", "parts": []})
+        except Exception as error:
+            if is_rate_limited(error):
+                log.warning("The model provider is rate limiting the copilot")
+                yield _sse("error", {"message": "The copilot is busy."})
+                yield _sse("final", {"content": BUSY_MESSAGE, "parts": []})
+            else:
+                log.exception("Copilot turn failed")
+                yield _sse("error", {"message": "The copilot hit an error."})
+                yield _sse(
+                    "final", {"content": "Sorry, something went wrong on my side. Please try again.", "parts": []}
+                )
         finally:
             await backend.aclose()
 

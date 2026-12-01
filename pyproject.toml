@@ -12,7 +12,11 @@ dependencies = [
   "redis>=5.2",
   "langgraph>=0.2",
   "langchain-anthropic>=0.3",
+  "langchain-google-genai>=4.5.3",
 ]
+
+[project.scripts]
+clarix-agents = "clarix_agents.main:run"
 
 [dependency-groups]
 dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "ruff>=0.8"]
@@ -35,3 +39,5 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+# Long prose strings (briefs, tool descriptions) stay on one line; the formatter wraps code.
+ignore = ["E501"]

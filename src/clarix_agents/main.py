@@ -10,22 +10,31 @@ from fastapi import FastAPI
 from .api.turns import router as turns_router
 from .config import settings
 from .data.db import close_pool, open_pool
-from .orchestrator.dispatcher import listen
+from .orchestrator import agents
+from .orchestrator.dispatcher import dispatcher, listen
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("clarix")
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await open_pool()
-    listener = asyncio.create_task(listen(settings().redis_url)) if settings().redis_url else None
+    tasks: list[asyncio.Task] = []
+    # The background agents read the agent views and hear the backend on Redis; without either they stay off and
+    # the copilot still works.
+    if settings().redis_url and settings().agent_database_url:
+        agents.register(dispatcher)
+        tasks = [asyncio.create_task(listen(settings().redis_url)), asyncio.create_task(agents.sweep(dispatcher))]
+    else:
+        log.info("Background agents off: they need REDIS_URL and AGENT_DATABASE_URL")
     try:
         yield
     finally:
-        if listener:
-            listener.cancel()
+        for task in tasks:
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await listener
+                await task
         await close_pool()
 
 

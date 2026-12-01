@@ -1,6 +1,6 @@
 # clarix-agents
 
-The Clarix multi-agent service (Python, FastAPI, LangGraph, Claude Haiku 5.5): the copilot, and the background
+The Clarix multi-agent service (Python, FastAPI, LangGraph; Gemini first, Claude Haiku 5.5 after, see `models.py`): the copilot, and the background
 agents (triage, allocation, missions, briefings). Before project work, read the workspace `PROJECT_CONTEXT.md` and
 the design in `docs/decisions.md` (2026-12-01 multi-agent row) and `docs/architecture.md` (agent contract).
 
@@ -30,6 +30,6 @@ the design in `docs/decisions.md` (2026-12-01 multi-agent row) and `docs/archite
 ## Commands
 
 - `uv sync`: install. `uv run pytest`: tests. `uv run ruff check src tests` and `uv run ruff format src tests`.
-- `uv run python -c "from clarix_agents.main import run; run()"`: start on `PORT` (default 8000).
+- `uv run clarix-agents`: start on `PORT` (default 8000).
 
 Copy `.env.example` to `.env`. `AGENT_SERVICE_TOKEN` must equal the backend's.
