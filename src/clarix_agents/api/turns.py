@@ -1,0 +1,70 @@
+"""POST /v1/turns: one copilot turn, called only by the backend, answered as server-sent events."""
+
+import hmac
+import json
+import logging
+from collections.abc import AsyncIterator
+from typing import Any, Literal
+
+from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from ..backend import BackendError, as_user
+from ..config import settings
+from ..graphs.copilot.graph import TurnContext, run_turn
+
+log = logging.getLogger("clarix.turns")
+router = APIRouter()
+
+
+class ActionAnswer(BaseModel):
+    id: str
+    decision: Literal["confirm", "cancel"]
+
+
+class Turn(BaseModel):
+    threadId: str
+    accountId: str
+    platformRole: str
+    message: str | None = None
+    action: ActionAnswer | None = None
+    delegatedToken: str
+
+
+def _require_backend(authorization: str | None) -> None:
+    expected = f"Service {settings().agent_service_token.get_secret_value()}"
+    if not authorization or not hmac.compare_digest(authorization.encode(), expected.encode()):
+        raise HTTPException(status_code=401)
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/v1/turns")
+async def turn(body: Turn, authorization: str | None = Header(default=None)) -> StreamingResponse:
+    _require_backend(authorization)
+    context = TurnContext(body.threadId, body.accountId, body.platformRole, body.delegatedToken)
+
+    async def stream() -> AsyncIterator[str]:
+        backend = as_user(body.delegatedToken)
+        try:
+            # Progress notes stream alongside the reply; a turn is never cancelled (2026-12-01).
+            yield _sse("progress", {"text": "Reading the conversation…"})
+            # The backend already stored the user's side of this turn, so the history ends with it.
+            history = (await backend.get(f"/copilot/threads/{body.threadId}/messages"))["items"]
+            async for event, data in run_turn(history, context):
+                yield _sse(event, data)
+        except BackendError as error:
+            log.warning("Backend refused the copilot: %s", error)
+            yield _sse("error", {"message": "The copilot couldn't read this conversation."})
+            yield _sse("final", {"content": "Sorry, something went wrong on my side. Please try again.", "parts": []})
+        except Exception:
+            log.exception("Copilot turn failed")
+            yield _sse("error", {"message": "The copilot hit an error."})
+            yield _sse("final", {"content": "Sorry, something went wrong on my side. Please try again.", "parts": []})
+        finally:
+            await backend.aclose()
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"cache-control": "no-store"})
