@@ -16,6 +16,8 @@ class Specialist:
     description: str
     brief: str
     tool_names: tuple[str, ...]
+    # How a good coordinator handles this: what to ask about before a card, and what to offer after it.
+    playbook: str = ""
 
     def tools(self, me: Me) -> list[Tool]:
         return [_ALL[n] for n in self.tool_names if _ALL[n].allowed(me)]
@@ -40,6 +42,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "add_request_item",
             "edit_request",
         ),
+        playbook="Before the card: a description of the situation, the place, and every item in full (quantity, unit and what exactly is needed); then ask once whether anything else is needed. After: offer to add another item or show the event's needs.",
     ),
     Specialist(
         "donations",
@@ -47,6 +50,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
         "Help the user find funds items (type FUNDS, status OPEN) in events or appeals and donate. Show what is still "
         "needed before asking how much to give. A user can't donate to their own request.",
         ("find_events", "get_event_needs", "find_appeals", "donate"),
+        playbook="Before the card: show what each item still needs, then ask which item and how much. After: offer another item or appeal that is still short.",
     ),
     Specialist(
         "events",
@@ -67,6 +71,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "answer_invitation",
             "set_event_cover",
         ),
+        playbook="Creating an event: before the card, also ask, a question or two at a time, for a description, a cover image (they can attach one), which verified organization should lead it (offer the names from list_organizations), and whether to feature it on the home page. Inviting participants: offer the verified organizations not yet in it. Answering an invitation: show the organization's stock and ask what to declare and how much. After: offer whatever was skipped (cover, lead invitation, featuring) or more invitations.",
     ),
     Specialist(
         "allocation",
@@ -82,6 +87,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "withdraw_proposal",
             "decide_proposal",
         ),
+        playbook="Before proposing: show what the item still needs and the matching stock (owner, how much is left). After: offer the next open item, or agent suggestions for the event.",
     ),
     Specialist(
         "organization",
@@ -104,6 +110,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "set_org_logo",
             "set_item_picture",
         ),
+        playbook="Adding a member: ask their role and whether they volunteer. Adding stock: ask the quantity, a low-stock level, and whether to attach a picture. After: offer an item picture or more stock.",
     ),
     Specialist(
         "missions",
@@ -121,12 +128,14 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "cancel_mission",
             "complete_mission",
         ),
+        playbook="Offering a mission: suggest the organization's volunteers, least busy first. Completing one: ask for 1 to 5 photos as proof. After: offer the next open mission.",
     ),
     Specialist(
         "admin",
         "Administration: organization applications and account suspension.",
         "Help the system administrator review organization applications (with a reason) and suspend or reactivate accounts.",
         ("list_org_applications", "find_accounts", "review_organization", "set_account_status"),
+        playbook="Reviewing an organization or suspending an account: ask for the reason. After: offer the next pending application.",
     ),
     Specialist(
         "suggestions",
@@ -144,11 +153,13 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "override_urgency",
             "decide_suggestion",
         ),
+        playbook="Walk through each suggestion's reasoning before asking for a decision, and ask for the reason. After: offer the next pending suggestion.",
     ),
     Specialist(
         "help",
         "Questions about Clarix, events, appeals, or the user's own requests; anything that changes nothing.",
-        "Answer questions using what you can look up. If the user wants to change something, say what you can do for them.",
+        "Answer questions using what you can look up. You can't make changes yourself, but the copilot can: if the user "
+        "wants a change, never say it can't be done; say what will happen and ask them to confirm they want it.",
         (
             "find_events",
             "get_event_needs",
@@ -157,6 +168,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "list_my_requests",
             "list_organizations",
         ),
+        playbook="When the answer points to something the user could do, offer to do it for them.",
     ),
 )
 

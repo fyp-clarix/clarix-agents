@@ -111,7 +111,9 @@ LATER = [{"role": "ASSISTANT", "content": "Hi, welcome to Clarix."}, {"role": "U
 
 async def run(backend: FakeBackend, answer: dict[str, str] | None = None, history: list[dict[str, Any]] | None = None):
     events = [e async for e in graph.run_turn(history or LATER, CONTEXT, backend, answer)]
-    return events, events[-1][1]
+    final = events[-1][1]
+    # The hidden "context" part (which specialist is waiting on an answer) is checked in its own test.
+    return events, {**final, "parts": [p for p in final["parts"] if p["type"] != "context"]}
 
 
 APPEAL = {
@@ -532,3 +534,61 @@ async def test_a_bare_greeting_later_is_also_told_to_open_with_the_intro(model) 
         assert told_to_greet(recorder.prompts[0]), text
     for text in ("hi, how do I donate?", "history of my requests"):
         assert not graph._greeting([{"role": "USER", "content": text}]), text
+
+
+async def test_the_specialist_follows_its_playbook_and_offers_next_steps_after_a_confirmed_card(model) -> None:
+    from clarix_agents.graphs.copilot.specialists import SPECIALISTS
+
+    assert all(s.playbook for s in SPECIALISTS)
+    recorder = PromptRecorder([{"specialist": "events", "task": "Create an event"}], [{"text": "What happened?"}])
+    model["model"] = recorder
+    await run(FakeBackend())
+    assert f"Your playbook: {BY_NAME['events'].playbook}" in recorder.prompts[0]
+    assert "cover image" in recorder.prompts[0] and "lead" in recorder.prompts[0]
+
+    backend = FakeBackend()
+    backend.actions["act-3"] = {"id": "act-3", "method": "POST", "path": "/admin/events", "body": {"title": "Floods"}}
+    card = {
+        "type": "action",
+        "actionId": "act-3",
+        "summary": {"title": "Create an event", "fields": []},
+        "specialist": "events",
+        "task": "Create an event",
+    }
+    recorder = PromptRecorder([], [{"text": "Want me to invite a lead or add a cover next?"}])
+    model["model"] = recorder
+    _, final = await run(
+        backend, {"id": "act-3", "decision": "confirm"}, [{"role": "ASSISTANT", "content": "", "parts": [card]}]
+    )
+    assert "offer the natural next steps" in recorder.prompts[0]
+    assert final["content"].startswith("Done: Create an event.") and "invite a lead" in final["content"]
+
+
+async def test_an_answer_to_a_specialists_question_goes_back_to_that_specialist(model) -> None:
+    admin = {"id": "acc-1", "displayName": "Siti Admin", "platformRole": "SYSTEM_ADMIN", "membership": None}
+    model["model"] = ScriptedModel(
+        [{"specialist": "events", "task": "Create the Johor Bahru floods event"}],
+        [{"text": "Which organization should lead it?"}],
+    )
+    events = [
+        e
+        async for e in graph.run_turn(
+            [{"role": "USER", "content": "create an event"}], CONTEXT, FakeBackend(admin), None
+        )
+    ]
+    final = events[-1][1]
+    waiting = [p for p in final["parts"] if p["type"] == "context"]
+    assert waiting == [
+        {"type": "context", "specialist": "events", "task": "Create the Johor Bahru floods event", "remaining": []}
+    ]
+
+    history = [
+        {"role": "USER", "content": "create an event"},
+        {"role": "ASSISTANT", "content": final["content"], "parts": final["parts"]},
+        {"role": "USER", "content": "Jambatan, and don't feature it"},
+    ]
+    # Even when the router picks help, the answer goes back to the events specialist that asked.
+    recorder = PromptRecorder([{"specialist": "help", "task": "Answer"}], [{"text": "Got it."}])
+    model["model"] = recorder
+    await run(FakeBackend(admin), history=history)
+    assert "You are the events specialist" in recorder.prompts[0]

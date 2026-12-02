@@ -49,8 +49,18 @@ RULES = f"""You are {NAME}, the Clarix copilot, helping people coordinate disast
 - Use tools to look things up; never invent ids, names or numbers.
 - To make any change, call the matching action tool. It does NOT make the change: it shows the user a card to
   confirm. Never say something was done unless you were told it was confirmed and succeeded.
-- If a detail an action needs is missing, ask the user for it (only what is missing, one or two things at a time),
-  offering the valid choices you looked up. Don't guess.
+- Work like a helpful live agent: gather a complete picture before preparing a card, not just the required fields.
+  If a required detail is missing, ask for it, offering the valid choices you looked up. Don't guess.
+- Before the card, if useful optional details weren't given (for example an event's or request's description, an
+  item's description, a reason, a low-stock level), ask for them, and say they
+  can be skipped. If the user says to skip, or answers only part, go ahead with what you have; never ask twice.
+  Skip this when the user already gave everything, or is answering a question you asked.
+- Think one step ahead, like an experienced coordinator: follow your playbook for related things worth asking
+  about before the card and natural next steps to offer after a change. Ask like a conversation:
+  one or two related questions per message, then the next ones after the user answers; never one long list of
+  questions. Never re-ask something the user declined or skipped.
+- Sound like a friendly person, not a form: short, warm sentences; use the user's own first name (from their display name, never a place or event name) now and then. For a
+  request with several parts, restate what you understood in one line before the first card.
 - If an action tool answers with a problem, explain it simply and ask how to fix it.
 - Money is USDC to people. The API's unit for money is "TRNSK": always pass "TRNSK" as the unit in tools, treat
   "USDC" and "TRNSK" as the same, and never say "TRNSK" to the user.
@@ -135,28 +145,52 @@ async def route(state: State, config: RunnableConfig) -> State:
         return await _resume(state, ctx, write)
 
     options = available(ctx.me)
+    allowed = {o.name for o in options}
     write(("progress", {"text": "Working out what you need…"}))
+    # The task a specialist was in the middle of when it last asked the user something (see work()).
+    ongoing = _ongoing(state["history"])
+    if ongoing and ongoing["specialist"] not in allowed:
+        ongoing = None
+    carry_on = (
+        f"\nYour previous reply came from the {ongoing['specialist']} specialist, working on: {ongoing['task']}. If "
+        "the latest message answers it or carries on with it, the first step is that specialist with that task, "
+        "updated with the user's answer."
+        if ongoing
+        else ""
+    )
     menu = "\n".join(f"- {s.name}: {s.description}" for s in options)
     prompt = [
         _system(
             f"{RULES}\n\nYou are routing the user's latest message. The user is {ctx.me.describe()}.\n"
             f"Specialists available to this user:\n{menu}\nMake one step per change the user asks for, in order; one "
             "step if they ask for one thing. For example, 'create an event and invite X to lead it' is two steps: "
-            "create the event, then invite X to lead it. Use 'help' for questions."
+            "create the event, then invite X to lead it. If the user is saying yes to extras you offered earlier (for "
+            "example 'yes, add a cover and invite Kasih'), plan each one as its own step. Use 'help' only for "
+            f"questions that change nothing.{carry_on}"
         ),
         *_history(state["history"]),
     ]
     try:
         decided = await _model().with_structured_output(Route).ainvoke(prompt)
-        allowed = {o.name for o in options}
         steps = [s.model_dump() for s in decided.steps if s.specialist in allowed]
     except Exception as error:
         # A quota refusal is reported to the user, never hidden behind a plain answer that can't do the task.
         if is_rate_limited(error):
             raise
-        log.warning("Routing failed (%s); answering as help", type(error).__name__)
+        log.warning("Routing failed (%s); continuing the ongoing task or answering as help", type(error).__name__)
         steps = []
+    if ongoing and all(s["specialist"] == "help" for s in steps):
+        # An answer to a specialist's question goes back to that specialist: help can only look things up.
+        steps = [{"specialist": ongoing["specialist"], "task": ongoing["task"]}, *ongoing.get("remaining", [])]
     return {"steps": steps or [{"specialist": "help", "task": "Answer the user"}]}
+
+
+def _ongoing(history: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The specialist task the previous assistant reply left waiting on the user's answer, if any."""
+    for m in reversed(history[:-1]):
+        if m.get("role") == "ASSISTANT":
+            return next((p for p in (m.get("parts") or []) if p.get("type") == "context"), None)
+    return None
 
 
 async def work(state: State, config: RunnableConfig) -> State:
@@ -164,6 +198,7 @@ async def work(state: State, config: RunnableConfig) -> State:
     ctx = _ctx(config)
     content, notes = state.get("content", ""), list(state.get("notes", []))
     steps = list(state.get("steps", []))
+    waiting: dict[str, Any] | None = None
     while steps:
         step = steps.pop(0)
         specialist = BY_NAME.get(step["specialist"]) or BY_NAME["help"]
@@ -188,11 +223,16 @@ async def work(state: State, config: RunnableConfig) -> State:
         content += ("\n\n" if content.strip() and payload.strip() else "") + payload
         if payload.strip():
             notes.append(f"{specialist.name}: {payload}")
-            # A step that ended in words (usually a question) must be answered before later steps run; the next
-            # turn's supervisor re-plans from the whole conversation.
+            if specialist.name != "help":
+                # Remembered (not shown) so the user's answer goes back to this specialist next turn.
+                waiting = {"type": "context", "specialist": specialist.name, "task": step["task"], "remaining": steps}
+            # A step that ended in words (usually a question) must be answered before later steps run.
             if steps:
                 break
-    return {"content": content, "parts": list(ctx.parts), "steps": []}
+    parts = list(ctx.parts)
+    if waiting:
+        parts.append(waiting)
+    return {"content": content, "parts": parts, "steps": []}
 
 
 async def _resume(state: State, ctx: Ctx, write: Any) -> State:
@@ -229,8 +269,9 @@ async def _resume(state: State, ctx: Ctx, write: Any) -> State:
     # event and invite its lead"); then the steps that were waiting behind the card run.
     follow_up = {
         "specialist": card["specialist"],
-        "task": f"{card['task']}. '{title}' is now done and the user has already been told so. Do only what is "
-        "still left of this task, if anything. If nothing is left, output nothing at all: no summary, no confirmation.",
+        "task": f"{card['task']}. '{title}' is now done and the user has already been told so (don't repeat it). Do "
+        "what is still left of this task, if anything. If nothing is left, offer the natural next steps from your "
+        "playbook that the user hasn't done or declined, in one short question; if none apply, output nothing.",
     }
     return {"content": text, "notes": [note], "steps": [follow_up, *card.get("remaining", [])]}
 
@@ -251,7 +292,8 @@ async def _run_specialist(
     messages: list[BaseMessage] = [
         _system(
             f"{RULES}\n\nYou are the {specialist.name} specialist. {specialist.brief}\n"
-            f"The user is {ctx.me.describe()}.\nYour task: {task}\nEarlier in this turn:\n{context}"
+            + (f"Your playbook: {specialist.playbook}\n" if specialist.playbook else "")
+            + f"The user is {ctx.me.describe()}.\nYour task: {task}\nEarlier in this turn:\n{context}"
             + (
                 f'\nOpen your reply with exactly "{INTRO}", then continue on a new line (to a bare greeting, just ask '
                 "in one short line how you can help)."
