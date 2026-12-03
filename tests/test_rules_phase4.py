@@ -77,7 +77,7 @@ FACTS = {
     "mostUrgent": [{"title": "Medicine for the clinic tent", "score": 71.1}],
     "coverage": [{"category": "Food", "unit": "pack", "needed": 160.0, "covered": 77.0}],
     "shortages": [{"item": "Nurses", "shortfall": 2.0, "unit": "person"}],
-    "missions": {"COMPLETED": 4, "IN_PROGRESS": 5},
+    "missions": {"COMPLETED": 4, "IN_PROGRESS": 5, "CREATED": 3},
 }
 
 
@@ -87,7 +87,22 @@ def test_the_briefing_template_uses_only_its_facts() -> None:
     text = briefing.template(FACTS)
     assert text.startswith("Kelantan monsoon floods has 9 open requests.")
     assert "Medicine for the clinic tent (71.1 of 100)" in text and "Nurses (2 person)" in text
-    assert briefing.grounded(text, FACTS)
+    assert text.endswith("Waiting: 3 open missions and 4 suggestions to decide.")
+    assert len(text) <= briefing.MAX_CHARS and briefing.grounded(text, FACTS)
+
+
+async def test_a_long_model_briefing_falls_back_to_the_template(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from clarix_agents.graphs.background import briefing
+
+    class Model:
+        async def ainvoke(self, _messages):
+            return SimpleNamespace(content="Kelantan has 9 open requests. " * 20)
+
+    monkeypatch.setattr(briefing, "missing_key_message", lambda: None)
+    monkeypatch.setattr(briefing, "chat_model", Model)
+    assert (await briefing.write(FACTS))[1] == "TEMPLATE"
 
 
 async def test_a_model_briefing_with_an_invented_number_falls_back_to_the_template(monkeypatch) -> None:
