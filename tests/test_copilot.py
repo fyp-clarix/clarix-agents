@@ -321,6 +321,26 @@ async def test_a_place_is_found_from_its_area_when_only_one_fits() -> None:
         await place(ctx, "Penang")
 
 
+async def test_a_town_with_several_places_is_narrowed_by_the_other_words_or_asked_about() -> None:
+    from clarix_agents.tools.base import Ctx, ToolInputError
+    from clarix_agents.tools.lookups import place
+
+    town = [
+        {"id": "stadium", "name": "Sultan Muhammad IV Stadium", "area": "Kota Bharu"},
+        {"id": "mosque", "name": "Masjid Muhammadi", "area": "Kota Bharu"},
+    ]
+
+    class Backend(FakeBackend):
+        async def get(self, path, *args, **kwargs):
+            return {"items": town} if path == "/locations" else await super().get(path, *args, **kwargs)
+
+    ctx = Ctx(backend=Backend(), me=Me("a", "A", "MEMBER"), thread_id=THREAD)
+    assert (await place(ctx, "Kota Bharu stadium"))["id"] == "stadium"
+    assert (await place(ctx, "masjid muhammadi"))["id"] == "mosque"
+    with pytest.raises(ToolInputError, match="Masjid Muhammadi"):
+        await place(ctx, "Kota Bharu")
+
+
 async def test_after_a_confirmation_the_same_specialist_finishes_a_two_change_step(model) -> None:
     """A model that kept "create the event and invite its lead" as one step still gets the invitation done."""
     backend = FakeBackend({"id": "admin", "displayName": "Admin", "platformRole": "SYSTEM_ADMIN", "membership": None})

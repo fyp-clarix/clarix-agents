@@ -34,21 +34,29 @@ async def places(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 async def place(ctx: Ctx, ref: str) -> dict[str, Any]:
-    """A public place by id, name or area."""
+    """A public place by id, name or area; asks when more than one place fits."""
     key = ref.strip().lower()
     all_places = await places(ctx)
     for p in all_places:
-        if key in (p["id"].lower(), p["name"].lower(), (p.get("area") or "").lower()):
+        if key in (p["id"].lower(), p["name"].lower()):
             return p
-    # "Kota Bharu stadium" names the area: accept it when exactly one place fits, otherwise ask.
-    fits = [
+    in_area = [p for p in all_places if (p.get("area") or "").lower() == key]
+    if len(in_area) == 1:
+        return in_area[0]
+    # "Kota Bharu stadium" names the area and a word of the name: narrow the area's places by the other words.
+    fits = in_area or [
         p
         for p in all_places
         if (p.get("area") and p["area"].lower() in key) or (len(key) > 3 and key in p["name"].lower())
     ]
+    if len(fits) > 1:
+        words = [w for w in key.split() if len(w) > 2 and not any(w in (p.get("area") or "").lower() for p in fits)]
+        narrowed = [p for p in fits if words and all(w in p["name"].lower() for w in words)]
+        if len(narrowed) == 1:
+            return narrowed[0]
     if len(fits) == 1:
         return fits[0]
-    names = ", ".join(f"{p['name']} ({p.get('area')})" for p in all_places)
+    names = ", ".join(f"{p['name']} ({p.get('area')})" for p in (fits or all_places))
     raise ToolInputError(f"Which place is '{ref}'? Requests use these public places: {names}")
 
 
