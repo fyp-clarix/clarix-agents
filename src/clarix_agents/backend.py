@@ -31,6 +31,13 @@ class Backend:
     async def get(self, path: str, **params: Any) -> Any:
         return await self._send("GET", path, params=params or None)
 
+    async def get_bytes(self, path: str) -> tuple[bytes, str]:
+        """A binary response (a proof photo for the evidence review) and its content type."""
+        response = await self._client.get(path, headers={"accept": "image/*"})
+        if response.status_code >= 400:
+            raise BackendError(response.status_code, response.text[:200])
+        return response.content, response.headers.get("content-type", "application/octet-stream")
+
     async def post(self, path: str, body: dict[str, Any] | None = None, *, action_id: str | None = None) -> Any:
         return await self._send("POST", path, json=body or {}, action_id=action_id)
 

@@ -3,7 +3,8 @@
 - ``request`` changed → triage it (priority 0), and re-check review flags (duplicates, suspicious appeals).
 - ``request``, ``participation`` or ``assignment`` changed → allocation for its event (priority 1, so it runs after
   triage and sees fresh urgency). An ``event`` message (stock declared, status changed) goes straight to allocation.
-- ``mission`` changed (created, offered, answered) → volunteer suggestions.
+- ``mission`` changed (created, offered, answered) → volunteer suggestions; and (completed) → the delivery evidence
+  review, which flags suspicious proof to the requester and the lead (2026-12-14).
 - A sweep shortly after start-up and then hourly re-scores open requests (waiting time grows), re-runs allocation,
   volunteer suggestions and flags, sends stalled-mission reminders, and briefs every active event last. Unchanged
   inputs write nothing, so a sweep is cheap; the only model call is a briefing whose facts changed.
@@ -17,6 +18,7 @@ from ..backend import Backend, as_service
 from ..data import queries
 from ..graphs.background.allocation import allocate
 from ..graphs.background.briefing import brief
+from ..graphs.background.evidence import review_evidence
 from ..graphs.background.flags import raise_flags
 from ..graphs.background.missions import follow_up, suggest_volunteers
 from ..graphs.background.triage import triage
@@ -33,7 +35,7 @@ _TO_EVENT = {
     "assignment": queries.assignment_event,
 }
 # Agents that look at everything at once: any message of these kinds starts one (debounced) run.
-_TO_GLOBAL = {"mission": "volunteers", "request": "flags"}
+_TO_GLOBAL = {"mission": ("volunteers", "evidence"), "request": ("flags",)}
 
 
 def _with_backend(work: Callable[[Backend, Job], Awaitable[object]]) -> Callable[[Job], Awaitable[None]]:
@@ -54,7 +56,8 @@ def register(dispatcher: Dispatcher) -> None:
             dispatcher.schedule(Job("allocation", "event", event_id), delay=DEBOUNCE_SECONDS + 1)
 
     async def to_global(job: Job) -> None:
-        dispatcher.schedule(Job(_TO_GLOBAL[job.subject], ALL, ALL), delay=DEBOUNCE_SECONDS + 2)
+        for agent in _TO_GLOBAL[job.subject]:
+            dispatcher.schedule(Job(agent, ALL, ALL), delay=DEBOUNCE_SECONDS + 2)
 
     dispatcher.register(
         "triage", _with_backend(lambda b, j: triage(b, j.subject_id)), resources=["request"], priority=0
@@ -66,6 +69,7 @@ def register(dispatcher: Dispatcher) -> None:
     )
     dispatcher.register("volunteers", _with_backend(lambda b, j: suggest_volunteers(b)), resources=[], priority=2)
     dispatcher.register("flags", _with_backend(lambda b, j: raise_flags(b)), resources=[], priority=2)
+    dispatcher.register("evidence", _with_backend(lambda b, j: review_evidence(b)), resources=[], priority=2)
     dispatcher.register("follow-up", _with_backend(lambda b, j: follow_up(b)), resources=[], priority=2)
     dispatcher.register("briefing", _with_backend(lambda b, j: brief(b, j.subject_id)), resources=[], priority=3)
 
@@ -80,7 +84,7 @@ async def sweep(dispatcher: Dispatcher) -> None:
             events = await queries.active_event_ids()
             for event_id in events:
                 dispatcher.schedule(Job("allocation", "event", event_id), delay=DEBOUNCE_SECONDS * 2)
-            for agent in ("volunteers", "flags", "follow-up"):
+            for agent in ("volunteers", "flags", "evidence", "follow-up"):
                 dispatcher.schedule(Job(agent, ALL, ALL), delay=DEBOUNCE_SECONDS * 3)
             # Last: a briefing reads the urgency, suggestions and missions the others just wrote.
             for event_id in events:

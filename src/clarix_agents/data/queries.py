@@ -287,3 +287,44 @@ async def event_facts(event_id: str) -> dict[str, Any]:
         "shortages": [{"item": s["description"], "shortfall": s["shortfall"], "unit": s["unit"]} for s in shortages],
         "missions": {m["status"]: m["count"] for m in missions},
     }
+
+
+async def recent_completions_for_evidence(days: int = 14) -> list[dict[str, Any]]:
+    """Completions declared in the last ``days`` days, with their event, item, request and acceptance time."""
+    return await fetch(
+        """SELECT d."id", d."commitmentId", d."submittedAt", c."createdAt" AS "acceptedAt", m."id" AS "missionId",
+                  i."id" AS "itemId", i."description" AS "itemDescription", r."id" AS "requestId", r."title" AS "requestTitle",
+                  r."eventId", c."acceptedQuantity"::float AS "quantity", i."unit", cat."name" AS "category"
+           FROM agent.completion d
+           JOIN agent.commitment c ON c."id" = d."commitmentId"
+           JOIN agent.mission m ON m."commitmentId" = c."id"
+           JOIN agent.item i ON i."id" = c."itemId"
+           JOIN agent.category cat ON cat."id" = i."categoryId"
+           JOIN agent.request r ON r."id" = i."requestId"
+           WHERE d."submittedAt" > now() - make_interval(days => %s)
+           ORDER BY d."submittedAt", d."id\"""",
+        days,
+    )
+
+
+async def proofs(declaration_ids: list[str]) -> list[dict[str, Any]]:
+    """Proof photo fingerprints (hash and size, never the picture or where it is stored) of these completions."""
+    if not declaration_ids:
+        return []
+    return await fetch(
+        """SELECT p."id", p."declarationId", p."sha256", p."byteSize" FROM agent.proof p
+           WHERE p."declarationId" = ANY(%s::uuid[]) ORDER BY p."declarationId", p."uploadedAt", p."id\"""",
+        declaration_ids,
+    )
+
+
+async def hashes_used_elsewhere(declaration_id: str, hashes: list[str]) -> set[str]:
+    """Which of these photo hashes are also attached to a different completion (any time, any event)."""
+    if not hashes:
+        return set()
+    rows = await fetch(
+        """SELECT DISTINCT p."sha256" FROM agent.proof p WHERE p."sha256" = ANY(%s) AND p."declarationId" <> %s::uuid""",
+        hashes,
+        declaration_id,
+    )
+    return {r["sha256"] for r in rows}
