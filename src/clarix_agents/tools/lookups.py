@@ -33,10 +33,16 @@ async def places(ctx: Ctx) -> list[dict[str, Any]]:
     return (await ctx.cached("/locations"))["items"]
 
 
-async def place(ctx: Ctx, ref: str) -> dict[str, Any]:
-    """A public place by id, name or area; asks when more than one place fits."""
+async def stock_places(ctx: Ctx) -> list[dict[str, Any]]:
+    """Where the organization may hold stock: its own sites, or the public places while it has declared none."""
+    sites = (await ctx.backend.get(f"/organizations/{require_org(ctx)}/sites"))["items"]
+    return sites or await places(ctx)
+
+
+async def place(ctx: Ctx, ref: str, *, stock: bool = False) -> dict[str, Any]:
+    """A public place (or, with stock, one of the organization's stock sites) by id, name or area; asks when more than one fits."""
     key = ref.strip().lower()
-    all_places = await places(ctx)
+    all_places = await (stock_places(ctx) if stock else places(ctx))
     for p in all_places:
         if key in (p["id"].lower(), p["name"].lower()):
             return p
@@ -57,7 +63,8 @@ async def place(ctx: Ctx, ref: str) -> dict[str, Any]:
     if len(fits) == 1:
         return fits[0]
     names = ", ".join(f"{p['name']} ({p.get('area')})" for p in (fits or all_places))
-    raise ToolInputError(f"Which place is '{ref}'? Requests use these public places: {names}")
+    used = "Stock is held at" if stock else "Requests use these public places:"
+    raise ToolInputError(f"Which place is '{ref}'? {used} {names}")
 
 
 def require_org(ctx: Ctx) -> str:

@@ -76,9 +76,16 @@ SPECIALISTS: tuple[Specialist, ...] = (
     Specialist(
         "allocation",
         "Matching declared stock to request items in an event, and deciding proposals for the user's own stock.",
-        "Help allocate stock. The event lead's coordinator proposes declared stock (same category and unit) for a "
-        "request item; the owning organization's coordinator accepts or rejects. Check what is left before proposing.",
+        "Help allocate stock. The event lead's coordinators allocate declared stock (same category and unit) to a "
+        "request item. Any organization's own stock is committed at once and becomes a mission; another organization's "
+        "stock is a proposal that organization's coordinator accepts or rejects. An organization never proposes to "
+        "itself. A coordinator of a participating organization that is not the lead may only commit its own stock. "
+        "Check what is left before allocating. The user names events and requests by title, never by id: find the "
+        "event with list_my_org_events (or find_events), then the request and its items by title in get_event_needs. "
+        "Never ask the user for an id.",
         (
+            "list_my_org_events",
+            "find_events",
             "get_event_detail",
             "get_event_needs",
             "list_event_proposals",
@@ -87,7 +94,7 @@ SPECIALISTS: tuple[Specialist, ...] = (
             "withdraw_proposal",
             "decide_proposal",
         ),
-        playbook="Before proposing: show what the item still needs and the matching stock (owner, how much is left). After: offer the next open item, or agent suggestions for the event.",
+        playbook="Before allocating: show what the item still needs and the matching stock (owner, how much is left), and say whether it commits now (the user's own stock) or waits for the owner. After: offer the next open item, or agent suggestions for the event.",
     ),
     Specialist(
         "organization",

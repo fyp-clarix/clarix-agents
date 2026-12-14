@@ -54,6 +54,15 @@ def test_duplicates_need_the_same_place_and_category_close_in_time_and_similar_o
     assert found == {("a", "b"): "similar titles", ("a", "f"): "same account"}
 
 
+def test_points_picked_within_a_kilometre_count_as_the_same_place() -> None:
+    # 2026-12-14: picked points never share a location id, so nearness decides.
+    near = RequestFacts("n1", "Clean water for the village", "u1", "x1", frozenset({"WATER"}), 0, 6.1254, 102.2381)
+    close = RequestFacts("n2", "Clean water for village", "u2", "x2", frozenset({"WATER"}), 1, 6.1290, 102.2400)
+    far = RequestFacts("n3", "Clean water for the village", "u3", "x3", frozenset({"WATER"}), 2, 6.2000, 102.2381)
+    found = {(x.id, y.id) for x, y, _, _ in flags.duplicates([near, close, far])}
+    assert found == {("n1", "n2")}
+
+
 def test_a_suspicious_appeal_lists_every_reason_and_a_normal_one_none() -> None:
     normal = AppealFacts("x", "Water filters", 3, 500, 3, 1)
     assert flags.suspicious(normal) == []

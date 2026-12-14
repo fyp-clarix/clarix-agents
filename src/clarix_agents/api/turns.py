@@ -24,12 +24,27 @@ class ActionAnswer(BaseModel):
     decision: Literal["confirm", "cancel"]
 
 
+class PageEntity(BaseModel):
+    kind: Literal["event", "request", "mission", "organization", "appeal"]
+    id: str
+    label: str
+
+
+class PageContext(BaseModel):
+    """The page the user is on (2026-12-14), checked by the backend. A pointer only: tools still read as the user."""
+
+    path: str
+    view: str | None = None
+    entities: list[PageEntity] = []
+
+
 class Turn(BaseModel):
     threadId: str
     accountId: str
     platformRole: str
     message: str | None = None
     action: ActionAnswer | None = None
+    pageContext: PageContext | None = None
     delegatedToken: str
 
 
@@ -46,7 +61,8 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 @router.post("/v1/turns")
 async def turn(body: Turn, authorization: str | None = Header(default=None)) -> StreamingResponse:
     _require_backend(authorization)
-    context = TurnContext(body.threadId, body.accountId, body.platformRole, body.delegatedToken)
+    page = body.pageContext.model_dump() if body.pageContext else None
+    context = TurnContext(body.threadId, body.accountId, body.platformRole, body.delegatedToken, page)
 
     async def stream() -> AsyncIterator[str]:
         backend = as_user(body.delegatedToken)

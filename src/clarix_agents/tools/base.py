@@ -52,13 +52,15 @@ class Me:
         return self.platform_role == "SYSTEM_ADMIN"
 
     def has(self, *roles: str) -> bool:
-        return self.org_role in roles
+        # An ORG_ADMIN may do whatever any role of its organization may (2026-12-14), as in the backend.
+        return self.org_role == "ORG_ADMIN" or self.org_role in roles
 
     def describe(self) -> str:
         if self.is_admin:
             return f"{self.display_name}, the system administrator"
         if self.org_role:
-            return f"{self.display_name}, {self.org_role} of {self.org_name} (organization id {self.org_id})"
+            volunteer = ", also a volunteer" if self.volunteer else ""
+            return f"{self.display_name}, {self.org_role} of {self.org_name} (organization id {self.org_id}){volunteer}"
         return f"{self.display_name}, a member with no organization"
 
     @staticmethod
@@ -82,6 +84,8 @@ class Ctx:
     backend: Backend
     me: Me
     thread_id: str
+    #: The page the user is on (see graphs/copilot/graph.describe_page); a hint for the model, never an authority.
+    page: dict[str, Any] | None = None
     _cache: dict[str, Any] = field(default_factory=dict)
     #: Cards a read tool adds to the reply (for example suggestion cards); streamed and stored with it.
     parts: list[dict[str, Any]] = field(default_factory=list)

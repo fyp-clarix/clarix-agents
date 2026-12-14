@@ -238,19 +238,31 @@ async def _propose(ctx: Ctx, a: Propose) -> Prepared:
         raise ToolInputError(
             f"Only {contribution['remainingQuantity']} {contribution['inventory']['unit']} of that stock is left"
         )
+    # Own stock is committed at once and becomes a mission (the lead's, or a participant's own, 2026-12-14); anyone
+    # else's waits for its owner. The backend refuses a participant proposing another's stock.
+    own = participation["organization"]["id"] == ctx.me.org_id
+    needs = await ctx.backend.get(f"/public/events/{a.event_id}")
+    target = next(
+        ((r, i) for r in needs.get("requests", []) for i in r.get("items", []) if i["id"] == a.item_id),
+        None,
+    )
+    if not target:
+        raise ToolInputError("That item isn't in this event; use get_event_needs")
+    request, item = target
     return Prepared(
         "POST",
         f"/organizations/{require_org(ctx)}/events/{a.event_id}/assignments",
         {"stockContributionId": a.stock_contribution_id, "itemId": a.item_id, "quantity": quantity(a.quantity)},
-        "Propose stock for a request item",
+        "Commit your stock to a request item" if own else "Propose stock for a request item",
         [
             ("Event", detail["event"]["title"]),
+            ("Request", request["title"]),
+            ("Item", item["description"]),
             ("From", participation["organization"]["name"]),
             ("Stock", f"{a.quantity} {contribution['inventory']['unit']} of {contribution['inventory']['name']}"),
-            ("Item", a.item_id),
         ],
-        warning="The owning organization still has to accept.",
-        progress="Proposing…",
+        warning="This creates the mission now." if own else "The owning organization still has to accept.",
+        progress="Committing…" if own else "Proposing…",
     )
 
 
@@ -386,6 +398,14 @@ TOOLS = [
         allowed=invitation_answerer,
     ),
     ReadTool(
+        "list_my_org_events",
+        "Events the user's organization takes part in (event id, title, status, its role). Start here to find an event "
+        "or a request by name.",
+        NoArgs,
+        lambda c, a: c.backend.get(f"/organizations/{require_org(c)}/participations", status="ACTIVE", limit=50),
+        allowed=in_org,
+    ),
+    ReadTool(
         "get_event_detail",
         "An event the user's organization takes part in: participations and their declared stock (ids, remaining).",
         EventId,
@@ -477,14 +497,14 @@ TOOLS = [
         "As the event lead, propose declared stock for a request item.",
         Propose,
         _propose,
-        allowed=lead_coordinator,
+        allowed=coordinator,
     ),
     WriteTool(
         "withdraw_proposal",
         "As the event lead, withdraw a proposal its owner hasn't decided yet.",
         EventAssignment,
         _withdraw,
-        allowed=lead_coordinator,
+        allowed=coordinator,
     ),
     WriteTool(
         "decide_proposal",

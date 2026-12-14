@@ -40,6 +40,8 @@ async def raise_flags(backend: Backend, now: datetime | None = None) -> int:
                 r["locationId"],
                 frozenset(r["categories"]),
                 (r["createdAt"] - _EPOCH).total_seconds() / 3600,
+                r.get("latitude"),
+                r.get("longitude"),
             )
             for r in group
         ]

@@ -1,6 +1,7 @@
 """Review flags (flags-v1), 2026-12-01. Pure code; a flag asks a person to look, it never blocks or changes anything.
 
-Duplicates: two open requests at the same place that share a category, posted within 72 hours of each other, whose
+Duplicates: two open requests at the same place (the same location, or since 2026-12-14, when a request may sit at a
+point picked on the map, within 1 km of each other) that share a category, posted within 72 hours of each other, whose
 titles share at least 60% of their words (Jaccard), or that came from the same account.
 
 Suspicious appeals: three signals, an account under 24 hours old, a target over five times the usual appeal target,
@@ -9,12 +10,14 @@ weaker signals flag only together (a new account alone is common, and in a fresh
 All the reasons found are listed.
 """
 
+import math
 import re
 from dataclasses import dataclass
 
 RULE_VERSION = "flags-v1"
 DUPLICATE_WINDOW_HOURS = 72
 TITLE_SIMILARITY = 0.6
+SAME_PLACE_KM = 1.0
 NEW_ACCOUNT_HOURS = 24
 TARGET_FACTOR = 5
 APPEALS_PER_DAY = 3
@@ -30,6 +33,25 @@ class RequestFacts:
     location_id: str
     categories: frozenset[str]
     created_hours: float  # hours since some fixed moment; only differences matter
+    latitude: float | None = None
+    longitude: float | None = None
+
+
+def km_between(a: RequestFacts, b: RequestFacts) -> float | None:
+    """Great-circle distance, or None when either point is unknown."""
+    if None in (a.latitude, a.longitude, b.latitude, b.longitude):
+        return None
+    p1, p2 = math.radians(a.latitude), math.radians(b.latitude)  # type: ignore[arg-type]
+    dp, dl = p2 - p1, math.radians(b.longitude - a.longitude)  # type: ignore[operator]
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371 * math.asin(math.sqrt(h))
+
+
+def same_place(a: RequestFacts, b: RequestFacts) -> bool:
+    if a.location_id == b.location_id:
+        return True
+    km = km_between(a, b)
+    return km is not None and km <= SAME_PLACE_KM
 
 
 def words(title: str) -> set[str]:
@@ -49,7 +71,7 @@ def duplicates(requests: list[RequestFacts]) -> list[tuple[RequestFacts, Request
         for b in ordered[i + 1 :]:
             if b.created_hours - a.created_hours > DUPLICATE_WINDOW_HOURS:
                 break
-            if a.location_id != b.location_id or not (a.categories & b.categories):
+            if not same_place(a, b) or not (a.categories & b.categories):
                 continue
             score = round(similarity(a.title, b.title), 2)
             if score >= TITLE_SIMILARITY:

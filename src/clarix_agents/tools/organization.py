@@ -55,7 +55,7 @@ class NewStock(BaseModel):
     unit: str
     place: str = Field(description="Where it is kept: one of the public places")
     quantity: str
-    low_stock_alert: str | None = Field(None, description="Warn when fewer than this are left")
+    low_stock_alert: str | None = Field(None, description="Warn when this many or fewer are left")
 
 
 class AdjustStock(BaseModel):
@@ -137,7 +137,7 @@ async def _new_stock(ctx: Ctx, a: NewStock) -> Prepared:
     c = await item_category(ctx, a.category, a.unit)
     if c["supportedType"] == "FUNDS":
         raise ToolInputError("Money is not stock; it lives in the organization's wallet")
-    p = await place(ctx, a.place)
+    p = await place(ctx, a.place, stock=True)
     body = {
         "categoryId": c["id"],
         "locationId": p["id"],
@@ -157,7 +157,7 @@ async def _new_stock(ctx: Ctx, a: NewStock) -> Prepared:
             ("Category", c["name"]),
             ("Quantity", f"{a.quantity} {a.unit}"),
             ("Kept at", p["name"]),
-            *([("Alert below", a.low_stock_alert)] if a.low_stock_alert else []),
+            *([("Alert at or below", a.low_stock_alert)] if a.low_stock_alert else []),
         ],
         progress="Adding the stock…",
     )
@@ -174,7 +174,7 @@ async def _adjust_stock(ctx: Ctx, a: AdjustStock) -> Prepared:
         shown.append(("Quantity", f"{row['availableQuantity']} → {a.quantity} {row['unit']}"))
     if a.low_stock_alert is not None:
         body["lowStockThreshold"] = quantity(a.low_stock_alert)
-        shown.append(("Alert below", a.low_stock_alert))
+        shown.append(("Alert at or below", a.low_stock_alert))
     if not body:
         raise ToolInputError("Say what to change: the quantity or the alert level")
     return Prepared(

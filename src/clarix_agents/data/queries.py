@@ -197,9 +197,10 @@ async def moving_missions() -> list[dict[str, Any]]:
 async def open_requests_for_flags() -> list[dict[str, Any]]:
     return await fetch(
         """SELECT r."id", r."eventId", r."title", r."submittedById", r."locationId", r."createdAt",
+                  l."latitude"::float AS "latitude", l."longitude"::float AS "longitude",
                   ARRAY(SELECT DISTINCT c."code" FROM agent.item i JOIN agent.category c ON c."id" = i."categoryId"
                         WHERE i."requestId" = r."id") AS "categories"
-           FROM agent.request r WHERE r."status" = 'OPEN' ORDER BY r."id\""""
+           FROM agent.request r JOIN agent.location l ON l."id" = r."locationId" WHERE r."status" = 'OPEN' ORDER BY r."id\""""
     )
 
 
