@@ -45,8 +45,12 @@ def explain_volunteers(picked: list[Volunteer]) -> str:
     return f"Suggests offering it to {' and '.join(parts)}: the least busy volunteers who haven't declined it."
 
 
-def _load(n: int) -> str:
+def load(n: int) -> str:
+    """How busy a volunteer is, in words."""
     return "no other missions" if n == 0 else f"{n} other mission{'s' if n != 1 else ''}"
+
+
+_load = load
 
 
 @dataclass(frozen=True)

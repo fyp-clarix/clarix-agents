@@ -1,13 +1,15 @@
-"""Which background agent runs on what (2026-12-01, phases 3 and 4).
+"""Which background agent runs on what (2026-12-01; trimmed 2026-12-16).
+
+Nothing here scans everything on a timer any more, and allocation and volunteer matches are no longer worked out
+in the background: they are computed when someone looks (the copilot's watchers) or asks (/v1/matches), so they
+are never stale when shown. What still runs:
 
 - ``request`` changed → triage it (priority 0), and re-check review flags (duplicates, suspicious appeals).
-- ``request``, ``participation`` or ``assignment`` changed → allocation for its event (priority 1, so it runs after
-  triage and sees fresh urgency). An ``event`` message (stock declared, status changed) goes straight to allocation.
-- ``mission`` changed (created, offered, answered) → volunteer suggestions; and (completed) → the delivery evidence
-  review, which flags suspicious proof to the requester and the lead (2026-12-14).
-- A sweep shortly after start-up and then hourly re-scores open requests (waiting time grows), re-runs allocation,
-  volunteer suggestions and flags, sends stalled-mission reminders, and briefs every active event last. Unchanged
-  inputs write nothing, so a sweep is cheap; the only model call is a briefing whose facts changed.
+- ``mission`` changed (completed) → the delivery evidence review, which flags suspicious proof (2026-12-14).
+- ``request``, ``participation``, ``assignment``, ``mission`` or ``event`` changed → brief that event again, last,
+  so the briefing reads what the others just wrote. Unchanged facts write nothing and call no model.
+- After any change at all → ask the backend to re-check its pending suggestions (its stale sweep), once per burst.
+- On a plain hourly timer → the stalled-mission follow-up (reminders the backend sends at most daily).
 """
 
 import asyncio
@@ -16,26 +18,34 @@ from collections.abc import Awaitable, Callable
 
 from ..backend import Backend, as_service
 from ..data import queries
-from ..graphs.background.allocation import allocate
 from ..graphs.background.briefing import brief
 from ..graphs.background.evidence import review_evidence
 from ..graphs.background.flags import raise_flags
-from ..graphs.background.missions import follow_up, suggest_volunteers
+from ..graphs.background.missions import follow_up
 from ..graphs.background.triage import triage
-from .dispatcher import DEBOUNCE_SECONDS, SWEEP_SECONDS, Dispatcher, Job
+from .dispatcher import ANY, DEBOUNCE_SECONDS, FOLLOW_UP_SECONDS, Dispatcher, Job
 
 log = logging.getLogger("clarix.orchestrator")
 
-FIRST_SWEEP_SECONDS = 15.0
+FIRST_FOLLOW_UP_SECONDS = 60.0
 ALL = "all"
+RECHECK_PATH = "/internal/agent/recommendations/sweep"
 
-_TO_EVENT = {
+
+async def _same(event_id: str) -> str | None:
+    return event_id
+
+
+# What changed → the event to brief again.
+_TO_EVENT: dict[str, Callable[[str], Awaitable[str | None]]] = {
     "request": queries.request_event,
     "participation": queries.participation_event,
     "assignment": queries.assignment_event,
+    "mission": queries.mission_event,
+    "event": _same,
 }
-# Agents that look at everything at once: any message of these kinds starts one (debounced) run.
-_TO_GLOBAL = {"mission": ("volunteers", "evidence"), "request": ("flags",)}
+# Agents that look at everything of their kind at once: any message of these kinds starts one (debounced) run.
+_TO_GLOBAL = {"mission": ("evidence",), "request": ("flags",)}
 
 
 def _with_backend(work: Callable[[Backend, Job], Awaitable[object]]) -> Callable[[Job], Awaitable[None]]:
@@ -52,44 +62,38 @@ def _with_backend(work: Callable[[Backend, Job], Awaitable[object]]) -> Callable
 def register(dispatcher: Dispatcher) -> None:
     async def to_event(job: Job) -> None:
         event_id = await _TO_EVENT[job.subject](job.subject_id)
-        if event_id:  # an appeal has no event and no allocation
-            dispatcher.schedule(Job("allocation", "event", event_id), delay=DEBOUNCE_SECONDS + 1)
+        if event_id:  # an appeal has no event and no briefing
+            dispatcher.schedule(Job("briefing", "event", event_id), delay=DEBOUNCE_SECONDS + 5)
 
     async def to_global(job: Job) -> None:
         for agent in _TO_GLOBAL[job.subject]:
             dispatcher.schedule(Job(agent, ALL, ALL), delay=DEBOUNCE_SECONDS + 2)
+
+    async def to_recheck(_job: Job) -> None:
+        # One run however many things changed in the burst, after the agents above have written.
+        dispatcher.schedule(Job("recheck", ALL, ALL), delay=DEBOUNCE_SECONDS + 4)
 
     dispatcher.register(
         "triage", _with_backend(lambda b, j: triage(b, j.subject_id)), resources=["request"], priority=0
     )
     dispatcher.register("to-event", to_event, resources=list(_TO_EVENT), priority=0)
     dispatcher.register("to-global", to_global, resources=list(_TO_GLOBAL), priority=0)
-    dispatcher.register(
-        "allocation", _with_backend(lambda b, j: allocate(b, j.subject_id)), resources=["event"], priority=1
-    )
-    dispatcher.register("volunteers", _with_backend(lambda b, j: suggest_volunteers(b)), resources=[], priority=2)
+    dispatcher.register("to-recheck", to_recheck, resources=[ANY], priority=0)
     dispatcher.register("flags", _with_backend(lambda b, j: raise_flags(b)), resources=[], priority=2)
     dispatcher.register("evidence", _with_backend(lambda b, j: review_evidence(b)), resources=[], priority=2)
-    dispatcher.register("follow-up", _with_backend(lambda b, j: follow_up(b)), resources=[], priority=2)
     dispatcher.register("briefing", _with_backend(lambda b, j: brief(b, j.subject_id)), resources=[], priority=3)
+    dispatcher.register("recheck", _with_backend(lambda b, j: b.post(RECHECK_PATH)), resources=[], priority=4)
 
 
-async def sweep(dispatcher: Dispatcher) -> None:
-    """Re-checks everything open: first shortly after start-up, then every hour."""
-    await asyncio.sleep(FIRST_SWEEP_SECONDS)
+async def follow_up_timer() -> None:
+    """Stalled-mission reminders: first shortly after start-up, then every hour. Nothing else runs on a timer."""
+    await asyncio.sleep(FIRST_FOLLOW_UP_SECONDS)
     while True:
+        backend = as_service()
         try:
-            for request_id in await queries.open_request_ids():
-                dispatcher.schedule(Job("triage", "request", request_id), delay=0)
-            events = await queries.active_event_ids()
-            for event_id in events:
-                dispatcher.schedule(Job("allocation", "event", event_id), delay=DEBOUNCE_SECONDS * 2)
-            for agent in ("volunteers", "flags", "evidence", "follow-up"):
-                dispatcher.schedule(Job(agent, ALL, ALL), delay=DEBOUNCE_SECONDS * 3)
-            # Last: a briefing reads the urgency, suggestions and missions the others just wrote.
-            for event_id in events:
-                dispatcher.schedule(Job("briefing", "event", event_id), delay=DEBOUNCE_SECONDS * 6)
-            log.info("Sweep scheduled")
-        except Exception as error:  # noqa: BLE001 - try again next hour rather than stop sweeping
-            log.warning("Sweep failed: %s", type(error).__name__)
-        await asyncio.sleep(SWEEP_SECONDS)
+            await follow_up(backend)
+        except Exception as error:  # noqa: BLE001 - try again next hour rather than stop
+            log.warning("Follow-up failed: %s", type(error).__name__)
+        finally:
+            await backend.aclose()
+        await asyncio.sleep(FOLLOW_UP_SECONDS)

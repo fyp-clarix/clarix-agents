@@ -1,6 +1,8 @@
-"""The allocation agent: proposes declared stock for an event's open items (match-v1), or flags a shortage.
+"""Allocation matches: declared stock for an event's open items (match-v1), or a shortage flag.
 
-Deterministic code, no model. One suggestion per open goods or service item, reviewed by the event lead's lead
+Deterministic code, no model. Nothing here runs in the background any more (2026-12-16): matches are worked out
+when someone asks for them (the Suggestions page's refresh through /v1/matches, the copilot's "suggest
+allocations") or when a copilot watcher looks at the screen, so they are never stale when shown. One suggestion per open goods or service item, reviewed by the event lead's lead
 coordinators: a RESOURCE_MATCH becomes ordinary proposals when approved (owners still accept), a SHORTAGE_ALERT
 names verified organizations outside the event that hold that kind of stock. An item whose pending suggestion was
 built from the same inputs is left alone; a changed one replaces it (the backend marks the old one STALE).
@@ -23,16 +25,10 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
-async def suggestions(event_id: str) -> list[dict[str, Any]]:
-    """The suggestions match-v1 makes for an event now, as recommendation payloads (without posting them).
-
-    Shared by the background agent and the copilot's "suggest allocations", so both always agree.
-    """
-    lead = await queries.event_lead(event_id)
-    if not lead or lead["status"] != "ACTIVE" or not lead["organizationId"]:
-        return []
+def needs_from(rows: list[dict[str, Any]]) -> list[Need]:
+    """Open items (``queries.open_needs`` rows) that still need something once waiting proposals are counted."""
     needs = []
-    for row in await queries.open_needs(event_id):
+    for row in rows:
         still = round(row["target"] - row["covered"] - row["proposed"], 3)
         if still > 0:
             needs.append(
@@ -48,9 +44,12 @@ async def suggestions(event_id: str) -> list[dict[str, Any]]:
                     row["lon"],
                 )
             )
-    if not needs:
-        return []
-    stock = [
+    return needs
+
+
+def stock_from(rows: list[dict[str, Any]]) -> list[Stock]:
+    """Declared stock (``queries.event_stock`` rows) as match-v1 takes it."""
+    return [
         Stock(
             s["id"],
             s["ownerId"],
@@ -62,8 +61,22 @@ async def suggestions(event_id: str) -> list[dict[str, Any]]:
             s["lat"],
             s["lon"],
         )
-        for s in await queries.event_stock(event_id)
+        for s in rows
     ]
+
+
+async def suggestions(event_id: str) -> list[dict[str, Any]]:
+    """The suggestions match-v1 makes for an event now, as recommendation payloads (without posting them).
+
+    Shared by the copilot's "suggest allocations" and the Suggestions page's refresh (/v1/matches), so both agree.
+    """
+    lead = await queries.event_lead(event_id)
+    if not lead or lead["status"] != "ACTIVE" or not lead["organizationId"]:
+        return []
+    needs = needs_from(await queries.open_needs(event_id))
+    if not needs:
+        return []
+    stock = stock_from(await queries.event_stock(event_id))
     out = []
     for m in matching.match(needs, stock):
         kind = "RESOURCE_MATCH" if m.portions else "SHORTAGE_ALERT"
@@ -112,10 +125,14 @@ async def suggestions(event_id: str) -> list[dict[str, Any]]:
     return out
 
 
-async def allocate(backend: Backend, event_id: str) -> dict[str, int]:
-    """Posts the event's suggestions, skipping any whose pending one has the same inputs. Counts what it did."""
+async def post(
+    backend: Backend, event_id: str, planned: list[dict[str, Any]], *, announce: bool = True
+) -> dict[str, int]:
+    """Records suggestions, skipping any whose pending one has the same inputs. Counts what it did.
+
+    ``announce=False`` asks the backend not to notify anyone: the reviewer asked for them and is looking already.
+    """
     done = {"matched": 0, "shortages": 0, "unchanged": 0}
-    planned = await suggestions(event_id)
     if not planned:
         return done
     pending = await queries.pending_hashes(event_id)
@@ -123,10 +140,15 @@ async def allocate(backend: Backend, event_id: str) -> dict[str, int]:
         if pending.get((payload["type"], payload["itemId"])) == payload["inputHash"]:
             done["unchanged"] += 1
             continue
-        await backend.post("/internal/agent/recommendations", payload)
+        await backend.post("/internal/agent/recommendations", payload if announce else {**payload, "announce": False})
         done["matched" if payload["type"] == "RESOURCE_MATCH" else "shortages"] += 1
     log.info("Allocation for event %s: %s", event_id, done)
     return done
+
+
+async def allocate(backend: Backend, event_id: str, *, announce: bool = True) -> dict[str, int]:
+    """Works out the event's suggestions now and records the ones that changed."""
+    return await post(backend, event_id, await suggestions(event_id), announce=announce)
 
 
 def _qty(value: float) -> str:

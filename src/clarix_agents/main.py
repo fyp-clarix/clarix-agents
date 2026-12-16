@@ -1,4 +1,4 @@
-"""The Clarix agents service: the copilot (called by the backend per turn) and the background orchestrator."""
+"""The Clarix agents service: the copilot (turns and nudges, called by the backend) and the background orchestrator."""
 
 import asyncio
 import contextlib
@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 
+from .api.nudges import router as nudges_router
 from .api.turns import router as turns_router
 from .config import settings
 from .data.db import close_pool, open_pool
@@ -25,7 +26,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # the copilot still works.
     if settings().redis_url and settings().agent_database_url:
         agents.register(dispatcher)
-        tasks = [asyncio.create_task(listen(settings().redis_url)), asyncio.create_task(agents.sweep(dispatcher))]
+        tasks = [asyncio.create_task(listen(settings().redis_url)), asyncio.create_task(agents.follow_up_timer())]
     else:
         log.info("Background agents off: they need REDIS_URL and AGENT_DATABASE_URL")
     try:
@@ -40,6 +41,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Clarix agents", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.include_router(turns_router)
+app.include_router(nudges_router)
 
 
 @app.get("/health")

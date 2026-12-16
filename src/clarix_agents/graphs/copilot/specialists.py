@@ -10,6 +10,11 @@ _ALL = {
 }
 
 
+def tool_named(name: str) -> Tool | None:
+    """A copilot tool by name: how a nudge builds the same call a chat card would (see watchers/)."""
+    return _ALL.get(name)
+
+
 @dataclass(frozen=True)
 class Specialist:
     name: str

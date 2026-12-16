@@ -1,9 +1,13 @@
-"""Volunteer suggestions and stalled-mission follow-up (2026-12-01). Deterministic code, no model."""
+"""Volunteer suggestions and stalled-mission follow-up (2026-12-01). Deterministic code, no model.
+
+Volunteer suggestions no longer run in the background (2026-12-16): they are worked out when asked for
+(/v1/matches) or by a copilot watcher. The stalled-mission follow-up still runs, on an hourly timer."""
 
 import hashlib
 import json
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 from ...backend import Backend
 from ...data import queries
@@ -17,15 +21,17 @@ def _cap(unit: str, quantity: float) -> int | None:
     return int(quantity) if unit == "person" else None
 
 
-async def suggest_volunteers(backend: Backend) -> int:
-    """One VOLUNTEER_MATCH per open mission with nobody offered; returns how many it wrote."""
-    written = 0
-    open_missions = await queries.open_missions_without_volunteer()
-    if not open_missions:
-        return 0
-    keys = [f"mission:{m['id']}" for m in open_missions]
-    already = await queries.raised(keys)
+def cap(unit: str, quantity: float) -> int | None:
+    """Most volunteers a mission takes (see ``_cap``); public for the copilot's watchers."""
+    return _cap(unit, quantity)
+
+
+async def volunteer_matches(org_id: str | None = None, event_id: str | None = None) -> list[dict[str, Any]]:
+    """One VOLUNTEER_MATCH payload per open mission with nobody offered (without posting them): one
+    organization's, one event's, or (with neither) every such mission."""
+    open_missions = await queries.open_missions_without_volunteer(org_id, event_id)
     pools: dict[str, list[rules.Volunteer]] = {}
+    out = []
     for m in open_missions:
         if m["orgId"] not in pools:
             pools[m["orgId"]] = [
@@ -42,12 +48,7 @@ async def suggest_volunteers(backend: Backend) -> int:
             "load": [v.active_missions for v in picked],
             "declined": sorted(mission.declined),
         }
-        input_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
-        key = f"mission:{m['id']}"
-        if input_hash in already.get(key, set()):
-            continue
-        await backend.post(
-            "/internal/agent/recommendations",
+        out.append(
             {
                 "type": "VOLUNTEER_MATCH",
                 "eventId": m["eventId"],
@@ -63,10 +64,26 @@ async def suggest_volunteers(backend: Backend) -> int:
                     ]
                 },
                 "explanation": rules.explain_volunteers(picked),
-                "inputHash": input_hash,
-                "subjectKey": key,
-            },
+                "inputHash": hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest(),
+                "subjectKey": f"mission:{m['id']}",
+            }
         )
+    return out
+
+
+async def suggest_volunteers(
+    backend: Backend, *, org_id: str | None = None, event_id: str | None = None, announce: bool = True
+) -> int:
+    """Records the volunteer matches not already raised with the same inputs; returns how many it wrote."""
+    planned = await volunteer_matches(org_id, event_id)
+    if not planned:
+        return 0
+    already = await queries.raised([p["subjectKey"] for p in planned])
+    written = 0
+    for payload in planned:
+        if payload["inputHash"] in already.get(payload["subjectKey"], set()):
+            continue
+        await backend.post("/internal/agent/recommendations", payload if announce else {**payload, "announce": False})
         written += 1
     log.info("Volunteer suggestions: %s", written)
     return written

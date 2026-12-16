@@ -85,8 +85,9 @@ async def event_lead(event_id: str) -> dict[str, Any] | None:
 async def open_needs(event_id: str) -> list[dict[str, Any]]:
     """Open goods and service items of the event's open requests, with what is still uncovered and their urgency."""
     return await fetch(
-        f"""SELECT i."id" AS "itemId", r."title" AS "requestTitle", i."description", cat."code" AS "category",
-                   i."unit", i."targetQuantity"::float AS "target",
+        f"""SELECT i."id" AS "itemId", r."id" AS "requestId", r."title" AS "requestTitle", i."description",
+                   cat."code" AS "category", i."unit", i."targetQuantity"::float AS "target",
+                   EXISTS (SELECT 1 FROM agent.urgency u WHERE u."requestId" = r."id") AS "scored",
                    {_COVERED_GOODS}::float AS "covered",
                    COALESCE((SELECT SUM(a."quantity") FROM agent.assignment a
                              WHERE a."itemId" = i."id" AND a."status" = 'PROPOSED'), 0)::float AS "proposed",
@@ -108,7 +109,7 @@ async def event_stock(event_id: str) -> list[dict[str, Any]]:
     proposals still waiting for their owner, so the same stock is never suggested twice."""
     rows = await fetch(
         """SELECT s."id", s."organizationId" AS "ownerId", o."name" AS "ownerName", s."name", cat."code" AS "category",
-                  s."unit",
+                  s."unit", l."name" AS "place",
                   (s."remainingQuantity" - COALESCE((SELECT SUM(a."quantity") FROM agent.assignment a
                      WHERE a."stockContributionId" = s."id" AND a."status" = 'PROPOSED'), 0))::float AS "remaining",
                   l."latitude"::float AS "lat", l."longitude"::float AS "lon"
@@ -154,8 +155,11 @@ async def pending_hashes(event_id: str) -> dict[tuple[str, str], str | None]:
 # ── Phase 4: missions, volunteers, flags, briefings ──
 
 
-async def open_missions_without_volunteer() -> list[dict[str, Any]]:
-    """Open missions with no offer waiting or accepted, with who already declined them."""
+async def open_missions_without_volunteer(
+    org_id: str | None = None, event_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Open missions with no offer waiting or accepted, with who already declined them: one organization's, one
+    event's, or (with neither) all of them."""
     return await fetch(
         """SELECT m."id", m."contributorOrganizationId" AS "orgId", m."itemId", r."eventId", i."unit",
                   m."acceptedQuantity"::float AS "quantity",
@@ -165,8 +169,14 @@ async def open_missions_without_volunteer() -> list[dict[str, Any]]:
            JOIN agent.item i ON i."id" = m."itemId"
            JOIN agent.request r ON r."id" = i."requestId"
            WHERE m."status" = 'CREATED'
+             AND (%s::uuid IS NULL OR m."contributorOrganizationId" = %s::uuid)
+             AND (%s::uuid IS NULL OR r."eventId" = %s::uuid)
              AND NOT EXISTS (SELECT 1 FROM agent.volunteer_offer v WHERE v."missionId" = m."id" AND v."status" IN ('OFFERED', 'ACCEPTED'))
-           ORDER BY m."id\""""
+           ORDER BY m."id\"""",
+        org_id,
+        org_id,
+        event_id,
+        event_id,
     )
 
 
@@ -328,3 +338,221 @@ async def hashes_used_elsewhere(declaration_id: str, hashes: list[str]) -> set[s
         declaration_id,
     )
     return {r["sha256"] for r in rows}
+
+
+# ── The copilot's watchers and /v1/matches (2026-12-16): one event, one mission or one organization at a time ──
+
+_URGENCY = """(SELECT COALESCE(u."overrideScore", u."score") FROM agent.urgency u
+               WHERE u."requestId" = r."id" ORDER BY u."assessedAt" DESC LIMIT 1)::float"""
+
+
+async def mission_event(mission_id: str) -> str | None:
+    row = await fetch_one(
+        """SELECT r."eventId" FROM agent.mission m JOIN agent.item i ON i."id" = m."itemId"
+           JOIN agent.request r ON r."id" = i."requestId" WHERE m."id" = %s""",
+        mission_id,
+    )
+    return row["eventId"] if row else None
+
+
+async def event_for(event_id: str, org_id: str) -> dict[str, Any] | None:
+    """An event with its lead and this organization's place in it (``myRole`` is None when it takes no part)."""
+    return await fetch_one(
+        """SELECT e."id", e."title", e."status", lead."organizationId" AS "leadId", lo."name" AS "leadName",
+                  (SELECT p."role" FROM agent.participation p WHERE p."eventId" = e."id"
+                     AND p."organizationId" = %s AND p."status" = 'ACTIVE' LIMIT 1) AS "myRole"
+           FROM agent.event e
+           LEFT JOIN agent.participation lead ON lead."eventId" = e."id" AND lead."role" = 'LEAD'
+                AND lead."status" = 'ACTIVE'
+           LEFT JOIN agent.organization lo ON lo."id" = lead."organizationId"
+           WHERE e."id" = %s""",
+        org_id,
+        event_id,
+    )
+
+
+async def org_active_events(org_id: str) -> list[dict[str, Any]]:
+    """Active events this organization takes part in, with its role in each."""
+    return await fetch(
+        """SELECT e."id", e."title", p."role" FROM agent.participation p JOIN agent.event e ON e."id" = p."eventId"
+           WHERE p."organizationId" = %s AND p."status" = 'ACTIVE' AND e."status" = 'ACTIVE' ORDER BY e."id\"""",
+        org_id,
+    )
+
+
+async def holders_outside(event_id: str) -> list[dict[str, Any]]:
+    """Verified organizations outside the event with stock on hand, by kind: who the lead could invite for a gap."""
+    return await fetch(
+        """SELECT cat."code" AS "category", inv."unit", o."id" AS "organizationId", o."name",
+                  SUM(inv."availableQuantity")::float AS "available"
+           FROM agent.inventory inv
+           JOIN agent.organization o ON o."id" = inv."organizationId" AND o."verificationStatus" = 'VERIFIED'
+           JOIN agent.category cat ON cat."id" = inv."categoryId"
+           WHERE inv."availableQuantity" > 0
+             AND NOT EXISTS (SELECT 1 FROM agent.participation p WHERE p."eventId" = %s
+                             AND p."organizationId" = o."id" AND p."status" IN ('ACTIVE', 'PENDING'))
+           GROUP BY cat."code", inv."unit", o."id", o."name"
+           ORDER BY cat."code", inv."unit", "available" DESC, o."id\"""",
+        event_id,
+    )
+
+
+async def proposals_for_owner(
+    org_id: str, event_id: str | None = None, assignment_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Proposals waiting on this organization's decision (oldest first), each with what its stock has now, what
+    other waiting proposals ask of the same stock, and whether its item still needs it."""
+    return await fetch(
+        f"""SELECT a."id", a."quantity"::float AS "quantity", a."itemId", a."stockContributionId" AS "stockId",
+                   s."name" AS "stockName", s."unit", s."remainingQuantity"::float AS "stockNow",
+                   s."status" AS "stockStatus",
+                   COALESCE((SELECT SUM(o."quantity") FROM agent.assignment o WHERE o."stockContributionId" = s."id"
+                             AND o."status" = 'PROPOSED' AND o."id" <> a."id"), 0)::float AS "otherWaiting",
+                   (SELECT count(*) FROM agent.assignment o WHERE o."stockContributionId" = s."id"
+                      AND o."status" = 'PROPOSED' AND o."id" <> a."id")::int AS "otherCount",
+                   i."description" AS "item", i."status" AS "itemStatus", i."targetQuantity"::float AS "target",
+                   {_COVERED_GOODS}::float AS "covered",
+                   r."id" AS "requestId", r."title" AS "requestTitle", r."status" AS "requestStatus",
+                   e."id" AS "eventId", e."title" AS "eventTitle", e."status" AS "eventStatus",
+                   {_URGENCY} AS "urgency"
+            FROM agent.assignment a
+            JOIN agent.stock s ON s."id" = a."stockContributionId"
+            JOIN agent.item i ON i."id" = a."itemId"
+            JOIN agent.request r ON r."id" = i."requestId"
+            JOIN agent.event e ON e."id" = s."eventId"
+            WHERE a."status" = 'PROPOSED' AND s."organizationId" = %s
+              AND (%s::uuid IS NULL OR s."eventId" = %s::uuid)
+              AND (%s::uuid IS NULL OR a."id" = %s::uuid)
+            ORDER BY a."createdAt", a."id" LIMIT 20""",
+        org_id,
+        event_id,
+        event_id,
+        assignment_id,
+        assignment_id,
+    )
+
+
+async def org_created_missions(
+    org_id: str, mission_id: str | None = None, event_id: str | None = None
+) -> list[dict[str, Any]]:
+    """An organization's missions nobody has started (oldest first), with who was offered, accepted or declined."""
+    return await fetch(
+        f"""SELECT m."id", m."itemId", r."eventId", i."unit", i."description" AS "item", r."title" AS "requestTitle",
+                   m."acceptedQuantity"::float AS "quantity", m."createdAt", {_URGENCY} AS "urgency",
+                   COALESCE(ARRAY(SELECT v."membershipId"::text FROM agent.volunteer_offer v
+                                  WHERE v."missionId" = m."id" AND v."status" = 'DECLINED'), '{{}}') AS "declined",
+                   COALESCE(ARRAY(SELECT v."membershipId"::text FROM agent.volunteer_offer v
+                                  WHERE v."missionId" = m."id" AND v."status" = 'OFFERED'), '{{}}') AS "offered",
+                   (SELECT count(*) FROM agent.volunteer_offer v
+                      WHERE v."missionId" = m."id" AND v."status" = 'ACCEPTED')::int AS "accepted",
+                   (SELECT min(v."offeredAt") FROM agent.volunteer_offer v
+                      WHERE v."missionId" = m."id" AND v."status" = 'OFFERED') AS "oldestOffer"
+            FROM agent.mission m
+            JOIN agent.item i ON i."id" = m."itemId"
+            JOIN agent.request r ON r."id" = i."requestId"
+            WHERE m."status" = 'CREATED' AND m."contributorOrganizationId" = %s
+              AND (%s::uuid IS NULL OR m."id" = %s::uuid)
+              AND (%s::uuid IS NULL OR r."eventId" = %s::uuid)
+            ORDER BY m."createdAt", m."id" LIMIT 20""",
+        org_id,
+        mission_id,
+        mission_id,
+        event_id,
+        event_id,
+    )
+
+
+async def my_volunteer_offers(account_id: str) -> list[dict[str, Any]]:
+    """This person's own offers still waiting or accepted, on missions not finished (oldest first)."""
+    return await fetch(
+        """SELECT v."id", v."status", v."missionId", m."status" AS "missionStatus",
+                  m."acceptedQuantity"::float AS "quantity", i."unit", i."description" AS "item",
+                  r."title" AS "requestTitle", l."name" AS "place",
+                  EXISTS (SELECT 1 FROM agent.completion d WHERE d."commitmentId" = m."commitmentId") AS "completed"
+           FROM agent.volunteer_offer v
+           JOIN agent.membership ms ON ms."id" = v."membershipId" AND ms."status" = 'ACTIVE'
+           JOIN agent.mission m ON m."id" = v."missionId"
+           JOIN agent.item i ON i."id" = m."itemId"
+           JOIN agent.request r ON r."id" = i."requestId"
+           JOIN agent.location l ON l."id" = r."locationId"
+           WHERE ms."accountId" = %s AND v."status" IN ('OFFERED', 'ACCEPTED')
+             AND m."status" IN ('CREATED', 'IN_PROGRESS')
+           ORDER BY v."offeredAt", v."id" LIMIT 20""",
+        account_id,
+    )
+
+
+async def pending_invitations(org_id: str) -> list[dict[str, Any]]:
+    """Event invitations this organization has not answered (oldest first)."""
+    return await fetch(
+        """SELECT p."id", p."eventId", p."role", e."title" AS "eventTitle", e."status" AS "eventStatus"
+           FROM agent.participation p JOIN agent.event e ON e."id" = p."eventId"
+           WHERE p."organizationId" = %s AND p."status" = 'PENDING' AND e."status" <> 'CLOSED'
+           ORDER BY p."invitedAt", p."id" LIMIT 10""",
+        org_id,
+    )
+
+
+async def own_open_requests(account_id: str, event_id: str) -> list[dict[str, Any]]:
+    """Requests this person already has open in the event (newest first)."""
+    return await fetch(
+        """SELECT r."id", r."title", r."createdAt" FROM agent.request r
+           WHERE r."submittedById" = %s AND r."eventId" = %s AND r."status" = 'OPEN'
+           ORDER BY r."createdAt" DESC, r."id" LIMIT 5""",
+        account_id,
+        event_id,
+    )
+
+
+async def pending_applications() -> dict[str, Any]:
+    """How many organizations wait for review, and the one waiting longest."""
+    row = await fetch_one(
+        """SELECT count(*)::int AS "count",
+                  (SELECT o."id" FROM agent.organization o WHERE o."verificationStatus" = 'PENDING'
+                     ORDER BY o."createdAt", o."id" LIMIT 1) AS "oldestId",
+                  (SELECT o."name" FROM agent.organization o WHERE o."verificationStatus" = 'PENDING'
+                     ORDER BY o."createdAt", o."id" LIMIT 1) AS "oldestName"
+           FROM agent.organization WHERE "verificationStatus" = 'PENDING'"""
+    )
+    return row or {"count": 0, "oldestId": None, "oldestName": None}
+
+
+async def org_inventory(org_id: str) -> list[dict[str, Any]]:
+    """An organization's stock on hand, by row."""
+    return await fetch(
+        """SELECT inv."id", inv."name", cat."code" AS "category", inv."unit",
+                  inv."availableQuantity"::float AS "available"
+           FROM agent.inventory inv JOIN agent.category cat ON cat."id" = inv."categoryId"
+           WHERE inv."organizationId" = %s ORDER BY inv."id\"""",
+        org_id,
+    )
+
+
+async def stock_naming() -> list[dict[str, Any]]:
+    """How stock rows are named across organizations, with their kind and unit and how many rows use each."""
+    return await fetch(
+        """SELECT lower(inv."name") AS "name", cat."code" AS "category", inv."unit", count(*)::int AS "rows"
+           FROM agent.inventory inv JOIN agent.category cat ON cat."id" = inv."categoryId" AND cat."active"
+           GROUP BY lower(inv."name"), cat."code", inv."unit"
+           ORDER BY "rows" DESC, "name", cat."code", inv."unit" LIMIT 500"""
+    )
+
+
+async def most_urgent_uncovered(org_id: str) -> dict[str, Any] | None:
+    """The most urgent open request, in an active event this organization leads, that still has an item with
+    nothing committed or proposed for part of it."""
+    return await fetch_one(
+        f"""SELECT r."id", r."title", r."eventId", e."title" AS "eventTitle", {_URGENCY} AS "urgency"
+            FROM agent.request r
+            JOIN agent.event e ON e."id" = r."eventId" AND e."status" = 'ACTIVE'
+            JOIN agent.participation p ON p."eventId" = e."id" AND p."organizationId" = %s
+                 AND p."role" = 'LEAD' AND p."status" = 'ACTIVE'
+            WHERE r."status" = 'OPEN'
+              AND EXISTS (SELECT 1 FROM agent.item i WHERE i."requestId" = r."id" AND i."status" = 'OPEN'
+                          AND i."type" <> 'FUNDS'
+                          AND i."targetQuantity" > {_COVERED_GOODS}
+                              + COALESCE((SELECT SUM(a."quantity") FROM agent.assignment a
+                                          WHERE a."itemId" = i."id" AND a."status" = 'PROPOSED'), 0))
+            ORDER BY "urgency" DESC NULLS LAST, r."id" LIMIT 1""",
+        org_id,
+    )

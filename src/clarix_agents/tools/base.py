@@ -231,24 +231,42 @@ async def prepare_card(tool: WriteTool, ctx: Ctx, raw: dict[str, Any]) -> dict[s
     return action
 
 
+async def run_confirmed(
+    backend: Backend, action_id: str, method: str, path: str, body: dict[str, Any] | None
+) -> tuple[bool, Any]:
+    """Makes one confirmed call exactly as given (the backend bound it to the action) and records the outcome.
+
+    Returns (True, the API's answer) or (False, why it was refused). Shared by chat cards and accepted nudges.
+    """
+    try:
+        result = await backend.send(method, path, body, action_id=action_id)
+    except BackendError as error:
+        await _record(backend, action_id, "FAILED")
+        return False, error.message
+    await _record(backend, action_id, "EXECUTED")
+    return True, result
+
+
 async def execute_action(ctx: Ctx, action_id: str) -> tuple[bool, str]:
     """Makes the confirmed call exactly as the card showed it; records the outcome. Returns (ok, detail)."""
     action = await ctx.backend.get(f"/copilot/actions/{action_id}")
-    try:
-        if action.get("attachmentIds"):
-            # The backend uploads the stored images itself; the copilot never handles their bytes.
+    if action.get("attachmentIds"):
+        # The backend uploads the stored images itself; the copilot never handles their bytes.
+        try:
             result = await ctx.backend.post(f"/copilot/actions/{action_id}/execute")
-        else:
-            result = await ctx.backend.send(action["method"], action["path"], action.get("body"), action_id=action_id)
-    except BackendError as error:
-        await _record(ctx, action_id, "FAILED")
-        return False, error.message
-    await _record(ctx, action_id, "EXECUTED")
+        except BackendError as error:
+            await _record(ctx.backend, action_id, "FAILED")
+            return False, error.message
+        await _record(ctx.backend, action_id, "EXECUTED")
+    else:
+        ok, result = await run_confirmed(ctx.backend, action_id, action["method"], action["path"], action.get("body"))
+        if not ok:
+            return False, result
     return True, json.dumps(compact(result), ensure_ascii=False, default=str) if result else "done"
 
 
-async def _record(ctx: Ctx, action_id: str, status: str) -> None:
+async def _record(backend: Backend, action_id: str, status: str) -> None:
     try:
-        await ctx.backend.post(f"/copilot/actions/{action_id}/result", {"status": status})
+        await backend.post(f"/copilot/actions/{action_id}/result", {"status": status})
     except BackendError:
         pass  # the outcome is still in the API's own records

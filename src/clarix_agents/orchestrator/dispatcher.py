@@ -1,8 +1,8 @@
 """The background orchestrator: deterministic code, not an LLM (2026-12-01).
 
 It listens to the backend's ``clarix:live`` Redis channel, maps what changed to the agents that care, merges
-bursts (ten requests filed at once become one allocation run), keeps the order (triage before allocation, so
-matching sees fresh urgency) and runs a periodic sweep. Agents register handlers; phase 1 has none yet.
+bursts (ten requests filed at once become one briefing) and keeps the order (triage before the briefing, so it
+reads fresh urgency). It runs nothing on a timer (2026-12-16); agents register handlers (see agents.py).
 """
 
 import asyncio
@@ -17,7 +17,9 @@ log = logging.getLogger("clarix.orchestrator")
 
 CHANNEL = "clarix:live"
 DEBOUNCE_SECONDS = 5.0
-SWEEP_SECONDS = 3600.0
+FOLLOW_UP_SECONDS = 3600.0
+#: A route for every message, whatever changed.
+ANY = "*"
 
 
 @dataclass(frozen=True)
@@ -39,7 +41,7 @@ class Dispatcher:
     # resource name from the backend's LiveMessage → agents to run for it
     routes: dict[str, list[str]] = field(default_factory=dict)
     handlers: dict[str, Handler] = field(default_factory=dict)
-    # lower runs first: triage (0) before allocation and missions (1) before briefing (2)
+    # lower runs first: triage (0) before flags and evidence (2) before the briefing (3) and the stale re-check (4)
     priority: dict[str, int] = field(default_factory=dict)
     _pending: dict[Job, asyncio.TimerHandle] = field(default_factory=dict)
     _running: set[Job] = field(default_factory=set)
@@ -56,6 +58,9 @@ class Dispatcher:
             return
         for agent in sorted(self.routes.get(resource, []), key=lambda a: self.priority[a]):
             self.schedule(Job(agent, resource, subject_id), delay=DEBOUNCE_SECONDS + self.priority[agent])
+        # Agents that care that something changed, not what: one job however many messages arrive.
+        for agent in self.routes.get(ANY, []):
+            self.schedule(Job(agent, ANY, ANY), delay=DEBOUNCE_SECONDS + self.priority[agent])
 
     def schedule(self, job: Job, delay: float) -> None:
         """Runs the job after `delay`; a second trigger before then restarts the wait instead of queueing twice."""
